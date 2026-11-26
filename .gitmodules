@@ -1,0 +1,4 @@
+[submodule "course"]
+	path = course
+	url = https://github.com/GribanovDS/BSc-Neuroscience-and-Neurointerfaces-autumn-2026.git
+	ignore = untracked
