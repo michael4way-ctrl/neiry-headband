@@ -30,7 +30,7 @@ def wait_for(locator, ready, seconds, message):
 
 
 @contextmanager
-def connection(args):
+def connection(args, bipolar_channels=False):
     library = {"darwin": "libCapsuleClient.dylib", "win32": "CapsuleClient.dll"}[sys.platform]
     sdk = Capsule(str(COURSE / "CapsuleSDK" / library))
     sdk.set_log_level(Capsule_Log_Level.Error)
@@ -48,7 +48,7 @@ def connection(args):
     wait_for(locator, lambda: bool(serials), 20, "Устройство не найдено")
     device = Device(locator, serials[0], sdk.get_lib())
     try:
-        device.connect(bipolarChannels=False)
+        device.connect(bipolarChannels=bipolar_channels)
         wait_for(locator, device.is_connected, 40, "Нет подключения")
         yield locator, device
     finally:

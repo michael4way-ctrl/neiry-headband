@@ -28,9 +28,10 @@ def main():
     options = parser("ЭЭГ, сопротивление электродов и управление по мощности ритма")
     options.add_argument("--rhythm", choices=["alpha", "beta"], default="beta")
     options.add_argument("--threshold", type=float, default=6e-12)
+    options.add_argument("--bipolar", action="store_true", help="биполярные каналы, как в записи теста")
     args = options.parse_args()
     band = (8, 13) if args.rhythm == "alpha" else (13, 30)
-    with connection(args) as (locator, device):
+    with connection(args, bipolar_channels=args.bipolar) as (locator, device):
         channels = device.get_channel_names()
         names = [channels.get_name_by_index(i) for i in range(len(channels))]
         rate = device.get_eeg_sample_rate()
