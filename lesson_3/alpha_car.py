@@ -20,6 +20,14 @@ from train_eyes import alpha_fraction
 
 RX = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
 
+BLACK_COMMANDS = {b"F,35": b"AA516", b"L,35": b"AA813", b"R,35": b"AA714", b"S": b"AA507"}
+
+
+async def send_command(client, command, protocol):
+    payload = BLACK_COMMANDS[command] if protocol == "aa" else command
+    await client.write_gatt_char(RX, payload)
+
+
 
 def alpha_power(samples, rate):
     _, _, _, powers, good = analyze(np.asarray(samples), rate, (8, 13))
@@ -126,6 +134,7 @@ async def main():
     parser = argparse.ArgumentParser(description="Управление машинкой по альфа-ритму")
     parser.add_argument("--serial", default=os.environ.get("HEADBAND_SERIAL"))
     parser.add_argument("--car", default="neuro_car_black")
+    parser.add_argument("--protocol", choices=["aa", "percent"], help="формат команд прошивки")
     parser.add_argument("--model", type=Path, help="файл порога для обработанной ЭЭГ")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--turn", choices=["left", "right"], help="проверить поворот на полсекунды")
@@ -134,6 +143,7 @@ async def main():
     modes.add_argument("--practice", action="store_true", help="показать команды без машинки")
     parser.add_argument("--auto-model", type=Path, help="использовать сохранённый порог для совпадающего серийного номера")
     args = parser.parse_args()
+    protocol = args.protocol or ("aa" if args.car == "neuro_car_black" else "percent")
     if args.auto_model and args.model is None and args.auto_model.is_file():
         saved = json.loads(args.auto_model.read_text())
         if saved.get("serial") == args.serial:
@@ -146,10 +156,10 @@ async def main():
             try:
                 if args.turn:
                     command = b"L,35" if args.turn == "left" else b"R,35"
-                    await client.write_gatt_char(RX, command, response=True)
+                    await send_command(client, command, protocol)
                     await asyncio.sleep(0.5)
             finally:
-                await client.write_gatt_char(RX, b"S", response=True)
+                await send_command(client, b"S", protocol)
             print("Отправлена команда остановки.")
         return
 
@@ -198,14 +208,14 @@ async def main():
                 async for power in stream:
                     command = tilt.command(power, threshold)
                     if client is not None:
-                        await client.write_gatt_char(RX, command, response=True)
+                        await send_command(client, command, protocol)
                     names = {b"F,35": "вперёд", b"L,35": "влево", b"R,35": "вправо", b"S": "стоп"}
                     mode = "Тренировка" if args.practice else "Отправлено"
                     monitor.show(power, threshold, f"{mode}: {names[command]}", relative=bool(args.model))
             finally:
                 try:
                     if client is not None and client.is_connected:
-                        await client.write_gatt_char(RX, b"S", response=True)
+                        await send_command(client, b"S", protocol)
                 finally:
                     await stream.aclose()
 
