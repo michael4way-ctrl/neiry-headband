@@ -125,14 +125,21 @@ async def find_car(name):
 async def main():
     parser = argparse.ArgumentParser(description="Управление машинкой по альфа-ритму")
     parser.add_argument("--serial", default=os.environ.get("HEADBAND_SERIAL"))
-    parser.add_argument("--car", default="neuro_car_red")
+    parser.add_argument("--car", default="neuro_car_black")
     parser.add_argument("--model", type=Path, help="файл порога для обработанной ЭЭГ")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--turn", choices=["left", "right"], help="проверить поворот на полсекунды")
     modes.add_argument("--check", action="store_true", help="проверить Bluetooth командой остановки")
     modes.add_argument("--monitor", action="store_true", help="смотреть ЭЭГ и сопротивление без машинки")
     modes.add_argument("--practice", action="store_true", help="показать команды без машинки")
+    parser.add_argument("--auto-model", type=Path, help="использовать сохранённый порог для совпадающего серийного номера")
     args = parser.parse_args()
+    if args.auto_model and args.model is None and args.auto_model.is_file():
+        saved = json.loads(args.auto_model.read_text())
+        if saved.get("serial") == args.serial:
+            args.model = args.auto_model
+        else:
+            print("Для этой повязки измерим порог заново.")
     if args.check or args.turn:
         car = await find_car(args.car)
         async with BleakClient(car) as client:
