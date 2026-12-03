@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import json
 import os
 import sys
 import time
@@ -15,6 +16,7 @@ from eeg_control import analyze
 from headband import connection, streaming
 from CapsuleSDK.MEMS import MEMS
 from steering import HeadTilt
+from train_eyes import alpha_fraction
 
 RX = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
 
@@ -42,19 +44,22 @@ class Monitor:
         self.contact = " · ".join(values)
         self.updated = time.monotonic()
 
-    def show(self, power, threshold=None, status=""):
+    def show(self, power, threshold=None, status="", relative=False):
         signal = "нет пригодного окна" if power is None else f"α {power * 1e12:.1f} мкВ²"
+        if relative and power is not None:
+            signal = f"Доля α {power:.1%}"
         if power is not None and threshold:
             count = min(20, round(10 * power / threshold))
             meter = "█" * count + "·" * (20 - count)
-            signal += f"  {meter[:10]}│{meter[10:]}  порог {threshold * 1e12:.1f}"
+            limit = f"{threshold:.1%}" if relative else f"{threshold * 1e12:.1f}"
+            signal += f"  {meter[:10]}│{meter[10:]}  порог {limit}"
         contact = self.contact or "ждём значения"
         if self.contact:
             contact += f" ({time.monotonic() - self.updated:.0f} с назад)"
         print(f"{signal}  |  {status}  |  Датчики: {contact}", flush=True)
 
 
-async def readings(locator, device, step):
+async def readings(locator, device, step, relative=False):
     rate = device.get_eeg_sample_rate()
     samples = deque(maxlen=round(3 * rate))
     last_stamp = None
@@ -63,12 +68,13 @@ async def readings(locator, device, step):
     def receive(_, packet):
         nonlocal last_stamp, count
         channels = packet.get_channels_count()
+        value = packet.get_processed_value if relative else packet.get_raw_value
         for i in range(packet.get_samples_count()):
             stamp = packet.get_timestamp(i)
             if last_stamp is not None and not 0 < stamp - last_stamp <= 1.5 * 1000 / rate:
                 samples.clear()
                 count = 0
-            samples.append([packet.get_raw_value(ch, i) for ch in range(channels)])
+            samples.append([value(ch, i) for ch in range(channels)])
             last_stamp = stamp
             count += 1
 
@@ -80,7 +86,8 @@ async def readings(locator, device, step):
             if time.monotonic() >= next_read:
                 power = None
                 if len(samples) == samples.maxlen and count >= round(0.7 * rate * step):
-                    power = alpha_power(samples, rate)
+                    feature = alpha_fraction if relative else alpha_power
+                    power = feature(np.asarray(samples), rate)
                 if count == 0:
                     samples.clear()
                 count = 0
@@ -119,6 +126,7 @@ async def main():
     parser = argparse.ArgumentParser(description="Управление машинкой по альфа-ритму")
     parser.add_argument("--serial", default=os.environ.get("HEADBAND_SERIAL"))
     parser.add_argument("--car", default="neuro_car_red")
+    parser.add_argument("--model", type=Path, help="файл порога для обработанной ЭЭГ")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--turn", choices=["left", "right"], help="проверить поворот на полсекунды")
     modes.add_argument("--check", action="store_true", help="проверить Bluetooth командой остановки")
@@ -155,16 +163,30 @@ async def main():
         tilt = HeadTilt()
         mems = MEMS(device, locator.get_lib())
         mems.set_on_update(tilt.receive)
-        baseline = await calibrate(locator, device, "открой", monitor)
-        active = await calibrate(locator, device, "закрой", monitor)
-        if active <= baseline:
-            raise RuntimeError("При закрытых глазах альфа не выросла. Проверь контакт и повтори.")
-        threshold = (baseline + active) / 2
-        print(f"Порог: {threshold:.2e} В². Закрытые глаза — стоп. Открой глаза для настройки руля.")
+        if args.model:
+            model = json.loads(args.model.read_text())
+            channels = device.get_channel_names()
+            names = [channels.get_name_by_index(i) for i in range(len(channels))]
+            if (model["feature"] != "processed_alpha_8_13_over_4_30" or
+                    model["serial"] != args.serial or model["channels"] != names or
+                    model["rate"] != device.get_eeg_sample_rate()):
+                raise RuntimeError("Модель рассчитана для другой записи или конфигурации повязки.")
+            threshold = float(model["threshold"])
+            if not 0 < threshold < 1:
+                raise ValueError("Некорректный порог доли альфа.")
+            print(f"Порог из записи: {threshold:.1%}. Выше порога — стоп.")
+        else:
+            baseline = await calibrate(locator, device, "открой", monitor)
+            active = await calibrate(locator, device, "закрой", monitor)
+            if active <= baseline:
+                raise RuntimeError("При закрытых глазах альфа не выросла. Проверь контакт и повтори.")
+            threshold = (baseline + active) / 2
+            print(f"Порог: {threshold:.2e} В². Закрытые глаза — стоп.")
+        print("Открой глаза для настройки руля.")
         await tilt.calibrate(locator, device)
         input("Нажми Enter для тренировки. " if args.practice else "Поставь машинку на старт и нажми Enter. Ctrl+C — выход. ")
         async with (nullcontext() if args.practice else BleakClient(car)) as client:
-            stream = readings(locator, device, 0.5)
+            stream = readings(locator, device, 0.5, relative=bool(args.model))
             try:
                 async for power in stream:
                     command = tilt.command(power, threshold)
@@ -172,7 +194,7 @@ async def main():
                         await client.write_gatt_char(RX, command, response=True)
                     names = {b"F,35": "вперёд", b"L,35": "влево", b"R,35": "вправо", b"S": "стоп"}
                     mode = "Тренировка" if args.practice else "Отправлено"
-                    monitor.show(power, threshold, f"{mode}: {names[command]}")
+                    monitor.show(power, threshold, f"{mode}: {names[command]}", relative=bool(args.model))
             finally:
                 try:
                     if client is not None and client.is_connected:
