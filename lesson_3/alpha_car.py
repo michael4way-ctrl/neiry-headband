@@ -116,14 +116,22 @@ async def main():
     parser = argparse.ArgumentParser(description="Управление машинкой по альфа-ритму")
     parser.add_argument("--serial", default=os.environ.get("HEADBAND_SERIAL"))
     parser.add_argument("--car", default="neuro_car_red")
-    parser.add_argument("--check", action="store_true", help="проверить Bluetooth командой остановки")
-    parser.add_argument("--monitor", action="store_true", help="смотреть ЭЭГ и сопротивление без машинки")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--turn", choices=["left", "right"], help="проверить поворот на полсекунды")
+    modes.add_argument("--check", action="store_true", help="проверить Bluetooth командой остановки")
+    modes.add_argument("--monitor", action="store_true", help="смотреть ЭЭГ и сопротивление без машинки")
     args = parser.parse_args()
-    if args.check:
+    if args.check or args.turn:
         car = await find_car(args.car)
         async with BleakClient(car) as client:
-            await client.write_gatt_char(RX, b"S", response=True)
-            print("Машинка приняла команду остановки.")
+            try:
+                if args.turn:
+                    command = b"L,35" if args.turn == "left" else b"R,35"
+                    await client.write_gatt_char(RX, command, response=True)
+                    await asyncio.sleep(0.5)
+            finally:
+                await client.write_gatt_char(RX, b"S", response=True)
+            print("Отправлена команда остановки.")
         return
 
     if not args.serial:
