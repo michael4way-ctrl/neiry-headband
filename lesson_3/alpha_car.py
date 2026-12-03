@@ -4,6 +4,7 @@ import os
 import sys
 import time
 from collections import deque
+from contextlib import nullcontext
 from pathlib import Path
 
 import numpy as np
@@ -12,6 +13,8 @@ from bleak import BleakClient, BleakScanner
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lesson_2"))
 from eeg_control import analyze
 from headband import connection, streaming
+from CapsuleSDK.MEMS import MEMS
+from steering import HeadTilt
 
 RX = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
 
@@ -120,6 +123,7 @@ async def main():
     modes.add_argument("--turn", choices=["left", "right"], help="проверить поворот на полсекунды")
     modes.add_argument("--check", action="store_true", help="проверить Bluetooth командой остановки")
     modes.add_argument("--monitor", action="store_true", help="смотреть ЭЭГ и сопротивление без машинки")
+    modes.add_argument("--practice", action="store_true", help="показать команды без машинки")
     args = parser.parse_args()
     if args.check or args.turn:
         car = await find_car(args.car)
@@ -136,7 +140,7 @@ async def main():
 
     if not args.serial:
         parser.error("Укажи серийный номер повязки через --serial.")
-    car = None if args.monitor else await find_car(args.car)
+    car = None if args.monitor or args.practice else await find_car(args.car)
     args.band = True
     with connection(args, bipolar_channels=True) as (locator, device):
         monitor = Monitor(device)
@@ -148,23 +152,30 @@ async def main():
             finally:
                 await stream.aclose()
             return
+        tilt = HeadTilt()
+        mems = MEMS(device, locator.get_lib())
+        mems.set_on_update(tilt.receive)
         baseline = await calibrate(locator, device, "открой", monitor)
         active = await calibrate(locator, device, "закрой", monitor)
         if active <= baseline:
             raise RuntimeError("При закрытых глазах альфа не выросла. Проверь контакт и повтори.")
         threshold = (baseline + active) / 2
-        print(f"Порог: {threshold:.2e} В². Выше — вперёд, ниже — стоп.")
-        input("Поставь машинку на старт и нажми Enter. Для остановки нажми Ctrl+C. ")
-        async with BleakClient(car) as client:
+        print(f"Порог: {threshold:.2e} В². Закрытые глаза — стоп. Открой глаза для настройки руля.")
+        await tilt.calibrate(locator, device)
+        input("Нажми Enter для тренировки. " if args.practice else "Поставь машинку на старт и нажми Enter. Ctrl+C — выход. ")
+        async with (nullcontext() if args.practice else BleakClient(car)) as client:
             stream = readings(locator, device, 0.5)
             try:
                 async for power in stream:
-                    command = b"F,35" if power is not None and power >= threshold else b"S"
-                    await client.write_gatt_char(RX, command, response=True)
-                    monitor.show(power, threshold, f"Отправлено: {command.decode()}")
+                    command = tilt.command(power, threshold)
+                    if client is not None:
+                        await client.write_gatt_char(RX, command, response=True)
+                    names = {b"F,35": "вперёд", b"L,35": "влево", b"R,35": "вправо", b"S": "стоп"}
+                    mode = "Тренировка" if args.practice else "Отправлено"
+                    monitor.show(power, threshold, f"{mode}: {names[command]}")
             finally:
                 try:
-                    if client.is_connected:
+                    if client is not None and client.is_connected:
                         await client.write_gatt_char(RX, b"S", response=True)
                 finally:
                     await stream.aclose()
