@@ -24,6 +24,33 @@ def alpha_power(samples, rate):
     return None
 
 
+class Monitor:
+    def __init__(self, device):
+        self.contact = ""
+        self.updated = 0
+        device.set_on_resistances(self.on_contact)
+
+    def on_contact(self, _, packet):
+        values = []
+        for i in range(len(packet)):
+            ohms = packet.get_value(i)
+            value = f"{ohms / 1000:.0f} кОм" if np.isfinite(ohms) and ohms >= 0 else "—"
+            values.append(f"{packet.get_channel_name(i)} {value}")
+        self.contact = " · ".join(values)
+        self.updated = time.monotonic()
+
+    def show(self, power, threshold=None, status=""):
+        signal = "нет пригодного окна" if power is None else f"α {power * 1e12:.1f} мкВ²"
+        if power is not None and threshold:
+            count = min(20, round(10 * power / threshold))
+            meter = "█" * count + "·" * (20 - count)
+            signal += f"  {meter[:10]}│{meter[10:]}  порог {threshold * 1e12:.1f}"
+        contact = self.contact or "ждём значения"
+        if self.contact:
+            contact += f" ({time.monotonic() - self.updated:.0f} с назад)"
+        print(f"{signal}  |  {status}  |  Датчики: {contact}", flush=True)
+
+
 async def readings(locator, device, step):
     rate = device.get_eeg_sample_rate()
     samples = deque(maxlen=round(3 * rate))
@@ -60,13 +87,14 @@ async def readings(locator, device, step):
     raise RuntimeError("Потеряна связь с повязкой")
 
 
-async def calibrate(locator, device, state):
+async def calibrate(locator, device, state, monitor):
     input(f"Нажми Enter и {state} глаза на 15 секунд. ")
     powers = []
     stream = readings(locator, device, 3)
     try:
         for index in range(5):
             power = await anext(stream)
+            monitor.show(power, status=f"Калибровка {index + 1}/5")
             if index > 0 and power is not None:
                 powers.append(power)
     finally:
@@ -89,9 +117,10 @@ async def main():
     parser.add_argument("--serial", default=os.environ.get("HEADBAND_SERIAL"))
     parser.add_argument("--car", default="neuro_car_red")
     parser.add_argument("--check", action="store_true", help="проверить Bluetooth командой остановки")
+    parser.add_argument("--monitor", action="store_true", help="смотреть ЭЭГ и сопротивление без машинки")
     args = parser.parse_args()
-    car = await find_car(args.car)
     if args.check:
+        car = await find_car(args.car)
         async with BleakClient(car) as client:
             await client.write_gatt_char(RX, b"S", response=True)
             print("Машинка приняла команду остановки.")
@@ -99,10 +128,20 @@ async def main():
 
     if not args.serial:
         parser.error("Укажи серийный номер повязки через --serial.")
+    car = None if args.monitor else await find_car(args.car)
     args.band = True
     with connection(args, bipolar_channels=True) as (locator, device):
-        baseline = await calibrate(locator, device, "открой")
-        active = await calibrate(locator, device, "закрой")
+        monitor = Monitor(device)
+        if args.monitor:
+            stream = readings(locator, device, 0.5)
+            try:
+                async for power in stream:
+                    monitor.show(power, status="Наблюдение · моторы отключены")
+            finally:
+                await stream.aclose()
+            return
+        baseline = await calibrate(locator, device, "открой", monitor)
+        active = await calibrate(locator, device, "закрой", monitor)
         if active <= baseline:
             raise RuntimeError("При закрытых глазах альфа не выросла. Проверь контакт и повтори.")
         threshold = (baseline + active) / 2
@@ -114,7 +153,7 @@ async def main():
                 async for power in stream:
                     command = b"F,35" if power is not None and power >= threshold else b"S"
                     await client.write_gatt_char(RX, command, response=True)
-                    print("Вперёд" if command.startswith(b"F") else "Стоп", flush=True)
+                    monitor.show(power, threshold, f"Отправлено: {command.decode()}")
             finally:
                 try:
                     if client.is_connected:
