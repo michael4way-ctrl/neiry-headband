@@ -1,0 +1,132 @@
+import argparse
+import asyncio
+import os
+import sys
+import time
+from collections import deque
+from pathlib import Path
+
+import numpy as np
+from bleak import BleakClient, BleakScanner
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lesson_2"))
+from eeg_control import analyze
+from headband import connection, streaming
+
+RX = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
+
+
+def alpha_power(samples, rate):
+    _, _, _, powers, good = analyze(np.asarray(samples), rate, (8, 13))
+    good &= np.isfinite(powers)
+    if good.any():
+        return float(powers[good].mean())
+    return None
+
+
+async def readings(locator, device, step):
+    rate = device.get_eeg_sample_rate()
+    samples = deque(maxlen=round(3 * rate))
+    last_stamp = None
+    count = 0
+
+    def receive(_, packet):
+        nonlocal last_stamp, count
+        channels = packet.get_channels_count()
+        for i in range(packet.get_samples_count()):
+            stamp = packet.get_timestamp(i)
+            if last_stamp is not None and not 0 < stamp - last_stamp <= 1.5 * 1000 / rate:
+                samples.clear()
+                count = 0
+            samples.append([packet.get_raw_value(ch, i) for ch in range(channels)])
+            last_stamp = stamp
+            count += 1
+
+    device.set_on_eeg(receive)
+    next_read = time.monotonic() + step
+    with streaming(device):
+        while device.is_connected():
+            locator.update()
+            if time.monotonic() >= next_read:
+                power = None
+                if len(samples) == samples.maxlen and count >= round(0.7 * rate * step):
+                    power = alpha_power(samples, rate)
+                if count == 0:
+                    samples.clear()
+                count = 0
+                next_read = time.monotonic() + step
+                yield power
+            await asyncio.sleep(0.02)
+    raise RuntimeError("Потеряна связь с повязкой")
+
+
+async def calibrate(locator, device, state):
+    input(f"Нажми Enter и {state} глаза на 15 секунд. ")
+    powers = []
+    stream = readings(locator, device, 3)
+    try:
+        for index in range(5):
+            power = await anext(stream)
+            if index > 0 and power is not None:
+                powers.append(power)
+    finally:
+        await stream.aclose()
+    if len(powers) < 2:
+        raise RuntimeError("Мало чистого сигнала. Поправь повязку и повтори запуск.")
+    return float(np.median(powers))
+
+
+async def find_car(name):
+    result = await asyncio.wait_for(BleakScanner.discover(timeout=5, return_adv=True), 20)
+    matches = [d for d, ad in result.values() if (ad.local_name or d.name) == name]
+    if len(matches) != 1:
+        raise RuntimeError(f"Машинок с именем {name}: {len(matches)}. Проверь питание и имя.")
+    return matches[0]
+
+
+async def main():
+    parser = argparse.ArgumentParser(description="Управление машинкой по альфа-ритму")
+    parser.add_argument("--serial", default=os.environ.get("HEADBAND_SERIAL"))
+    parser.add_argument("--car", default="neuro_car_red")
+    parser.add_argument("--check", action="store_true", help="проверить Bluetooth командой остановки")
+    args = parser.parse_args()
+    car = await find_car(args.car)
+    if args.check:
+        async with BleakClient(car) as client:
+            await client.write_gatt_char(RX, b"S", response=True)
+            print("Машинка приняла команду остановки.")
+        return
+
+    if not args.serial:
+        parser.error("Укажи серийный номер повязки через --serial.")
+    args.band = True
+    with connection(args, bipolar_channels=True) as (locator, device):
+        baseline = await calibrate(locator, device, "открой")
+        active = await calibrate(locator, device, "закрой")
+        if active <= baseline:
+            raise RuntimeError("При закрытых глазах альфа не выросла. Проверь контакт и повтори.")
+        threshold = (baseline + active) / 2
+        print(f"Порог: {threshold:.2e} В². Выше — вперёд, ниже — стоп.")
+        input("Поставь машинку на старт и нажми Enter. Для остановки нажми Ctrl+C. ")
+        async with BleakClient(car) as client:
+            stream = readings(locator, device, 0.5)
+            try:
+                async for power in stream:
+                    command = b"F,35" if power is not None and power >= threshold else b"S"
+                    await client.write_gatt_char(RX, command, response=True)
+                    print("Вперёд" if command.startswith(b"F") else "Стоп", flush=True)
+            finally:
+                try:
+                    if client.is_connected:
+                        await client.write_gatt_char(RX, b"S", response=True)
+                finally:
+                    await stream.aclose()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass
+    except (RuntimeError, TimeoutError) as error:
+        sys.exit(str(error) or "Истекло время ожидания Bluetooth. Проверь доступ к Bluetooth.")
