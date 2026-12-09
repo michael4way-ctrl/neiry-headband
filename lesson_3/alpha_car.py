@@ -19,8 +19,9 @@ from steering import HeadTilt
 from train_eyes import alpha_fraction
 
 RX = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
+UART_SERVICE = "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
 
-BLACK_COMMANDS = {b"F,35": b"AA516", b"L,35": b"AA813", b"R,35": b"AA714", b"S": b"AA507"}
+BLACK_COMMANDS = {b"F,35": b"AA516", b"B,35": b"AA615", b"L,35": b"AA813", b"R,35": b"AA714", b"S": b"AA507"}
 
 
 async def send_command(client, command, protocol):
@@ -122,12 +123,31 @@ async def calibrate(locator, device, state, monitor):
     return float(np.median(powers))
 
 
+class CarNotFound(RuntimeError):
+    pass
+
+
 async def find_car(name):
-    result = await asyncio.wait_for(BleakScanner.discover(timeout=5, return_adv=True), 20)
-    matches = [d for d, ad in result.values() if (ad.local_name or d.name) == name]
-    if len(matches) != 1:
-        raise RuntimeError(f"Машинок с именем {name}: {len(matches)}. Проверь питание и имя.")
-    return matches[0]
+    matches = {}
+    uart_names = {}
+
+    def on_detected(device, advertisement):
+        advertised_name = advertisement.local_name or device.name
+        if advertised_name == name:
+            matches[device.address] = device
+        if UART_SERVICE in (uuid.lower() for uuid in advertisement.service_uuids):
+            uart_names[device.address] = advertised_name or "без имени"
+
+    async with BleakScanner(on_detected):
+        await asyncio.sleep(20)
+
+    if len(matches) == 1:
+        return next(iter(matches.values()))
+    if matches:
+        raise RuntimeError(f"Несколько машинок с именем {name}")
+    if uart_names:
+        raise CarNotFound(f"В эфире: {', '.join(sorted(set(uart_names.values())))}")
+    raise CarNotFound("За 20 с машинка не появилась в эфире BLE")
 
 
 async def main():
@@ -191,14 +211,14 @@ async def main():
             threshold = float(model["threshold"])
             if not 0 < threshold < 1:
                 raise ValueError("Некорректный порог доли альфа.")
-            print(f"Порог из записи: {threshold:.1%}. Выше порога — стоп.")
+            print(f"Порог из записи: {threshold:.1%}. Выше порога — задний ход.")
         else:
             baseline = await calibrate(locator, device, "открой", monitor)
             active = await calibrate(locator, device, "закрой", monitor)
             if active <= baseline:
                 raise RuntimeError("При закрытых глазах альфа не выросла. Проверь контакт и повтори.")
             threshold = (baseline + active) / 2
-            print(f"Порог: {threshold:.2e} В². Закрытые глаза — стоп.")
+            print(f"Порог: {threshold:.2e} В². Закрытые глаза — задний ход.")
         print("Открой глаза для настройки руля.")
         await tilt.calibrate(locator, device)
         input("Нажми Enter для тренировки. " if args.practice else "Поставь машинку на старт и нажми Enter. Ctrl+C — выход. ")
@@ -209,7 +229,7 @@ async def main():
                     command = tilt.command(power, threshold)
                     if client is not None:
                         await send_command(client, command, protocol)
-                    names = {b"F,35": "вперёд", b"L,35": "влево", b"R,35": "вправо", b"S": "стоп"}
+                    names = {b"F,35": "вперёд", b"B,35": "назад", b"L,35": "влево", b"R,35": "вправо", b"S": "стоп"}
                     mode = "Тренировка" if args.practice else "Отправлено"
                     monitor.show(power, threshold, f"{mode}: {names[command]}", relative=bool(args.model))
             finally:

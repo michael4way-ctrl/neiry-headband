@@ -60,7 +60,11 @@ class HeadTilt:
 
     def command(self, power, threshold):
         pos = self.position()
-        if pos is None or power is None or not np.isfinite(power) or power >= threshold:
+        if power is None or not np.isfinite(power):
+            return b"S"
+        if power >= threshold:
+            return b"B,35"
+        if pos is None:
             return b"S"
         distances = np.linalg.norm(np.asarray(self.reference) - pos, axis=1)
         if min(distances) > 0.26:
