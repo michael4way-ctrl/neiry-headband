@@ -21,12 +21,24 @@ from train_eyes import alpha_fraction
 RX = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
 UART_SERVICE = "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
 
-BLACK_COMMANDS = {b"F,35": b"AA516", b"B,35": b"AA615", b"L,35": b"AA813", b"R,35": b"AA714", b"S": b"AA507"}
+BLACK_COMMANDS = {
+    b"F,100": b"AA516,1023",
+    b"B,100": b"AA615,1023",
+    b"L,35": b"AA813",
+    b"R,35": b"AA714",
+    b"S": b"AA507",
+}
+
+
+CAR_PROTOCOLS = {"neuro_car_black": "aa", "neuro_car_red": "percent"}
+
+
+def command_payload(command, protocol):
+    return BLACK_COMMANDS[command] if protocol == "aa" else command
 
 
 async def send_command(client, command, protocol):
-    payload = BLACK_COMMANDS[command] if protocol == "aa" else command
-    await client.write_gatt_char(RX, payload)
+    await client.write_gatt_char(RX, command_payload(command, protocol))
 
 
 
@@ -163,7 +175,7 @@ async def main():
     modes.add_argument("--practice", action="store_true", help="показать команды без машинки")
     parser.add_argument("--auto-model", type=Path, help="использовать сохранённый порог для совпадающего серийного номера")
     args = parser.parse_args()
-    protocol = args.protocol or ("aa" if args.car == "neuro_car_black" else "percent")
+    protocol = args.protocol or CAR_PROTOCOLS.get(args.car, "percent")
     if args.auto_model and args.model is None and args.auto_model.is_file():
         saved = json.loads(args.auto_model.read_text())
         if saved.get("serial") == args.serial:
@@ -229,7 +241,7 @@ async def main():
                     command = tilt.command(power, threshold)
                     if client is not None:
                         await send_command(client, command, protocol)
-                    names = {b"F,35": "вперёд", b"B,35": "назад", b"L,35": "влево", b"R,35": "вправо", b"S": "стоп"}
+                    names = {b"F,100": "вперёд", b"B,100": "назад", b"L,35": "влево", b"R,35": "вправо", b"S": "стоп"}
                     mode = "Тренировка" if args.practice else "Отправлено"
                     monitor.show(power, threshold, f"{mode}: {names[command]}", relative=bool(args.model))
             finally:

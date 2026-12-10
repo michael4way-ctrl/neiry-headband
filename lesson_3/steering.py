@@ -63,10 +63,10 @@ class HeadTilt:
         if power is None or not np.isfinite(power):
             return b"S"
         if power >= threshold:
-            return b"B,35"
+            return b"B,100"
         if pos is None:
             return b"S"
         distances = np.linalg.norm(np.asarray(self.reference) - pos, axis=1)
         if min(distances) > 0.26:
             return b"S"
-        return (b"F,35", b"L,35", b"R,35")[np.argmin(distances)]
+        return (b"F,100", b"L,35", b"R,35")[np.argmin(distances)]

@@ -11,17 +11,13 @@ from tkinter import ttk
 import numpy as np
 from bleak import BleakClient
 
-from alpha_car import BLACK_COMMANDS, RX, CarNotFound, find_car
+from alpha_car import CAR_PROTOCOLS, RX, CarNotFound, command_payload, find_car
+from contact_map import ContactMap
 from head_model import CHANNELS, MODEL, ROOT, closed_score
 from panel_signal import read_band
 
 NAMES = {"F": "Вперёд", "B": "Назад", "S": "Стоп"}
-PAYLOAD = {
-    "F": BLACK_COMMANDS[b"F,35"],
-    "S": BLACK_COMMANDS[b"S"],
-    "B": BLACK_COMMANDS[b"B,35"],
-}
-CAR = "neuro_car_black"
+COMMANDS = {"F": b"F,100", "B": b"B,100", "S": b"S"}
 PAPER, INK, MUTED = "#f6f7f5", "#192b29", "#51635e"
 COLORS = ("#007e72", "#5a62ab", "#ac572a", "#784c86")
 
@@ -30,11 +26,12 @@ class Car:
     def __init__(self, log):
         self.log = log
         self.client = None
+        self.name = "neuro_car_black"
         self.lock = asyncio.Lock()
-        self.version = 0
 
-    async def connect(self):
-        target = await find_car(CAR)
+    async def connect(self, name):
+        target = await find_car(name)
+        self.name = name
         client = BleakClient(target, timeout=12)
         try:
             await client.connect()
@@ -44,41 +41,27 @@ class Car:
                 await client.disconnect()
             raise
         self.client = client
-        print(f"{CAR} [{target.address}] · подключена, отправлен стоп", flush=True)
+        print(f"{name} [{target.address}] · подключена, отправлен стоп", flush=True)
 
     @property
     def connected(self):
         return self.client is not None and self.client.is_connected
 
     async def write(self, client, key):
-        payload = PAYLOAD[key]
+        payload = command_payload(COMMANDS[key], CAR_PROTOCOLS[self.name])
+        start = time.monotonic()
         try:
             await asyncio.wait_for(client.write_gatt_char(RX, payload), 2)
         except Exception as exc:
-            self.log("ble_error", command=key, error=repr(exc))
+            self.log("ble_error", car=self.name, command=key, error=repr(exc))
             raise
-        self.log("ble_write", command=key, payload=payload.decode())
+        self.log("ble_write", car=self.name, command=key, payload=payload.decode(),
+                 write_ms=round((time.monotonic() - start) * 1000, 2))
 
     async def stop(self):
-        self.version += 1
         async with self.lock:
             if self.connected:
                 await self.write(self.client, "S")
-
-    async def pulse(self, key, report):
-        self.version += 1
-        version = self.version
-        try:
-            async with self.lock:
-                if version != self.version or not self.connected:
-                    return
-                await self.write(self.client, key)
-            report(NAMES[key])
-            await asyncio.sleep(0.6)
-        finally:
-            if version == self.version:
-                await self.stop()
-                report("Стоп")
 
     async def disconnect(self):
         try:
@@ -99,6 +82,9 @@ def plot(canvas, data):
         return
     x0, x1, top, bottom = 78, w - 15, 8, h - 26
     samples = data["samples"]
+    if samples is None:
+        canvas.create_text(w / 2, h / 2, text="Помеха в ЭЭГ", fill=MUTED)
+        return
     centered = samples - np.median(samples, axis=0)
     span = max(10, float(np.max(np.abs(centered))))
     height = (bottom - top) / len(data["names"])
@@ -122,12 +108,15 @@ def plot(canvas, data):
 
 
 class Panel:
-    def __init__(self, root, serial, log):
+    def __init__(self, root, serial, log, car_name="neuro_car_black", *, chimera=False):
         self.root, self.car, self.log = root, Car(log), log
+        self.chimera = chimera
         self.serial = tk.StringVar(value=serial)
         self.band_status = tk.StringVar(value="Отключена")
         self.car_status = tk.StringVar(value="Отключена")
         self.signal_status = tk.StringVar(value="—")
+        self.contact_status = tk.StringVar(value="Нет показаний")
+        self.contact_at = None
         self.action = tk.StringVar(value="—")
         self.preview = tk.StringVar(value="Нужна калибровка")
         self.reader = self.cancel = self.data = self.connect_task = None
@@ -139,12 +128,12 @@ class Panel:
         self.last_command = None
         self.last_write = 0.
         self.model_task = None
-        self.pulse_task = None
+        self.manual_direction = None
         self.reset_model()
 
         root.title("ЭЭГ и машинка")
-        root.geometry("860x650")
-        root.minsize(630, 545)
+        root.geometry("1000x660")
+        root.minsize(740, 590)
         root.configure(bg=PAPER)
         style = ttk.Style(root)
         style.theme_use("clam")
@@ -152,9 +141,6 @@ class Panel:
         style.configure("TButton", padding=(10, 7))
         style.configure("Title.TLabel", font=("Helvetica", 23, "bold"))
         style.configure("H.TLabel", font=("Helvetica", 14, "bold"))
-        style.configure(
-            "Stop.TButton", foreground="#9d362e", font=("Helvetica", 12, "bold")
-        )
         page = ttk.Frame(root, padding=18)
         page.pack(expand=True, fill="both")
         ttk.Label(page, text="ЭЭГ и машинка", style="Title.TLabel").pack(anchor="w")
@@ -173,7 +159,11 @@ class Panel:
             )
         self.entry = ttk.Entry(devices, textvariable=self.serial, width=15)
         self.entry.grid(row=0, column=1, sticky="w")
-        ttk.Label(devices, text=CAR).grid(row=1, column=1, sticky="w")
+        self.car_picker = ttk.Combobox(
+            devices, values=tuple(CAR_PROTOCOLS), state="readonly", width=16
+        )
+        self.car_picker.set(car_name)
+        self.car_picker.grid(row=1, column=1, sticky="w")
         self.band_button = ttk.Button(
             devices, text="Подключить", command=self.toggle_band
         )
@@ -183,19 +173,31 @@ class Panel:
         )
         self.car_button.grid(row=1, column=3, sticky="ew", pady=2)
 
-        header = ttk.Frame(page)
-        header.pack(fill="x", pady=(6, 3))
+        signals = ttk.Frame(page)
+        signals.pack(fill="both", expand=True, pady=(6, 0))
+        signals.columnconfigure(0, weight=1)
+        signals.rowconfigure(1, weight=1)
+        header = ttk.Frame(signals)
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 3))
         ttk.Label(header, text="Сигнал ЭЭГ", style="H.TLabel").pack(side="left")
         ttk.Label(header, textvariable=self.signal_status).pack(side="right")
         self.canvas = tk.Canvas(
-            page,
+            signals,
             bg="#ffffff",
+            width=280,
             height=180,
             highlightthickness=1,
             highlightbackground="#d2dfd8",
         )
-        self.canvas.pack(fill="both", expand=True)
+        self.canvas.grid(row=1, column=0, rowspan=2, sticky="nsew")
         self.canvas.bind("<Configure>", lambda _: plot(self.canvas, self.data))
+
+        ttk.Label(signals, text="Контакт электродов", style="H.TLabel").grid(
+            row=0, column=1, sticky="w", padx=(12, 0), pady=(0, 3))
+        self.contacts = ContactMap(signals)
+        self.contacts.grid(row=1, column=1, sticky="nsew", padx=(12, 0))
+        ttk.Label(signals, textvariable=self.contact_status).grid(
+            row=2, column=1, sticky="w", padx=(12, 0), pady=(3, 0))
 
         tabs = ttk.Notebook(page)
         tabs.pack(fill="x", pady=(12, 5))
@@ -210,14 +212,14 @@ class Panel:
             b.grid(row=0, column=i, sticky="ew", padx=2)
             manual.columnconfigure(i, weight=1)
             self.directions.append(b)
-        ttk.Label(manual, text="Одно нажатие — импульс 0,6 с.").grid(
+        ttk.Label(manual, text="Выбранное направление действует до смены направления или выхода из режима.").grid(
             row=1, column=0, columnspan=2, sticky="w", pady=(7, 0)
         )
         self.calibrate = ttk.Button(model, text="Калибровать", command=self.begin_step)
         self.calibrate.grid(row=0, column=0, sticky="w")
         self.try_model = ttk.Button(model, text="Начать движение", command=self.arm)
         self.try_model.grid(row=0, column=1, padx=6)
-        tabs.bind("<<NotebookTabChanged>>", lambda _: self.disarm())
+        tabs.bind("<<NotebookTabChanged>>", lambda _: self.finish_drive())
         ttk.Label(model, textvariable=self.preview, wraplength=560).grid(
             row=1, column=0, columnspan=3, sticky="w", pady=(7, 0)
         )
@@ -227,18 +229,6 @@ class Panel:
         ttk.Label(footer, textvariable=self.action, style="H.TLabel").pack(
             side="left", padx=6
         )
-        ttk.Button(
-            footer, text="Стоп  ·  пробел", style="Stop.TButton", command=self.stop
-        ).pack(side="right")
-        root.bind_class("CarStop", "<KeyPress-space>", lambda _: self.stop_key())
-        root.bind_class("CarStop", "<KeyRelease-space>", lambda _: "break")
-
-        def stop_binding(widget):
-            widget.bindtags(("CarStop", *widget.bindtags()))
-            for child in widget.winfo_children():
-                stop_binding(child)
-
-        stop_binding(root)
         root.protocol("WM_DELETE_WINDOW", self.close)
 
     def reset_model(self):
@@ -247,7 +237,7 @@ class Panel:
         self.collecting = False
         self.open_score = None
         self.eyes_closed = None
-        self.decision = "S"
+        self.decision = None
         self.notice = ""
         self.stable_since = time.monotonic()
         self.preview.set("Ждём сигнал повязки")
@@ -268,6 +258,7 @@ class Panel:
             self.band_button.state(["disabled"])
             self.band_status.set("Отключение…")
             self.clear_signal()
+            self.clear_contacts()
             return
         serial = self.serial.get().strip()
         if not serial.isdigit():
@@ -285,6 +276,9 @@ class Panel:
                     serial,
                     lambda data: self.messages.put(("frame", (time.monotonic(), data))),
                     self.cancel,
+                    lambda values, source: self.messages.put(
+                        ("contact", (time.monotonic(), values, source))),
+                    chimera=self.chimera,
                 )
             except Exception as exc:
                 error = str(exc)
@@ -300,6 +294,11 @@ class Panel:
         self.reset_model()
         plot(self.canvas, None)
 
+    def clear_contacts(self):
+        self.contact_at = None
+        self.contacts.update_values({})
+        self.contact_status.set("Нет свежих показаний")
+
     async def toggle_car(self):
         if self.disconnecting:
             return
@@ -307,26 +306,28 @@ class Panel:
             self.connect_task.cancel()
             return
         self.connect_task = asyncio.current_task()
+        name = self.car_picker.get()
+        self.car_picker.state(["disabled"])
         try:
             if self.car.connected:
                 self.disconnecting = True
                 self.car_button.state(["disabled"])
-                self.disarm()
+                self.finish_drive()
                 await self.car.disconnect()
                 self.car_status.set("Отключена")
                 self.log("car_disconnected")
             else:
                 self.car_button.configure(text="Отменить")
-                self.car_status.set("Ищу машинку…")
+                self.car_status.set(f"Ищу {name}…")
                 while True:
                     try:
-                        await self.car.connect()
+                        await self.car.connect(name)
                         break
                     except CarNotFound as exc:
-                        self.log("car_search", detail=str(exc))
+                        self.log("car_search", car=name, detail=str(exc))
                         self.car_status.set(f"Поиск продолжается. {exc}")
                 self.car_status.set("Подключена · BLE")
-                self.log("car_connected", address=self.car.client.address)
+                self.log("car_connected", car=name, address=self.car.client.address)
                 self.action.set("Стоп")
         except asyncio.CancelledError:
             self.car_status.set("Поиск отменён")
@@ -340,10 +341,13 @@ class Panel:
                 text="Отключить" if self.car.connected else "Подключить"
             )
             self.car_button.state(["!disabled"])
+            if not self.car.connected:
+                self.car_picker.state(["!disabled"])
 
     def drive(self, key):
         if self.car.connected and not self.disconnecting and not self.closing:
-            self.pulse_task = self.run(self.car.pulse(key, self.action.set))
+            self.manual_direction = key
+            self.control()
 
     def stop(self):
         self.armed = False
@@ -351,9 +355,8 @@ class Panel:
         if self.model_task and not self.model_task.done():
             self.model_task.cancel()
         self.model_task = None
-        if self.pulse_task and not self.pulse_task.done():
-            self.pulse_task.cancel()
-        self.pulse_task = None
+        self.manual_direction = None
+        self.last_command = None
 
         async def send():
             await self.car.stop()
@@ -365,9 +368,9 @@ class Panel:
         if self.armed:
             self.stop()
 
-    def stop_key(self):
-        self.stop()
-        return "break"
+    def finish_drive(self):
+        if self.armed or self.manual_direction:
+            self.stop()
 
     def begin_step(self):
         if not self.data or self.collecting or not self.weights:
@@ -434,22 +437,26 @@ class Panel:
                 f"{self.notice}{self.instruction()} · нажми «Записать». ЭЭГ: {estimate}"
             )
             return
-        key = "S"
         if score is None:
-            self.eyes_closed = None
-        else:
-            if self.eyes_closed is None:
-                self.eyes_closed = score >= self.threshold
-            elif score >= self.threshold + self.eye_margin:
-                self.eyes_closed = True
-            elif score <= self.threshold - self.eye_margin:
-                self.eyes_closed = False
-            key = "B" if self.eyes_closed else "F"
+            self.decision = None
+            held = self.last_command if self.armed else None
+            self.eyes_closed = (held == "B") if held else None
+            message = f"Продолжаем {NAMES[held].lower()}" if held else "Ждём сигнал"
+            self.preview.set(f"Помеха в ЭЭГ · {message}")
+            return
+
+        if self.eyes_closed is None:
+            self.eyes_closed = score >= self.threshold
+        elif score >= self.threshold + self.eye_margin:
+            self.eyes_closed = True
+        elif score <= self.threshold - self.eye_margin:
+            self.eyes_closed = False
+        key = "B" if self.eyes_closed else "F"
         if key != self.decision:
             self.stable_since = time.monotonic()
         self.decision = key
-        hint = {"F": "глаза открыты", "B": "глаза закрыты", "S": "помеха в ЭЭГ"}
-        self.preview.set(f"{hint[key].capitalize()} → {NAMES[key]}")
+        eyes = "закрыты" if self.eyes_closed else "открыты"
+        self.preview.set(f"Глаза {eyes} → {NAMES[key]}")
 
     def arm(self):
         if self.armed:
@@ -468,30 +475,35 @@ class Panel:
     def stream_timeout(self):
         return 3.5 if self.data and self.data["source"] == "Capsule" else 1.0
 
+    def drive_direction(self):
+        if self.armed:
+            return self.decision or self.last_command
+        return self.manual_direction
+
     def control(self):
         now = time.monotonic()
-        if not self.armed:
-            return
-        age = now - self.updated
-        if (
-            age > self.stream_timeout()
-            or not self.car.connected
-        ):
+        if self.armed and now - self.updated > self.stream_timeout():
             self.disarm()
+            return
+        if not self.car.connected:
+            self.finish_drive()
             return
         if self.model_task and not self.model_task.done():
             return
-        key = self.decision
-        if key != "S" and now - self.stable_since < 0.45:
+        key = self.drive_direction()
+        if not key:
             return
-        if key == self.last_command and (key == "S" or now - self.last_write < 0.5):
+        if key == self.last_command:
+            if now - self.last_write < 0.5:
+                return
+        elif self.armed and now - self.stable_since < 0.25:
             return
         self.model_task = self.run(self.send_model_command(key))
 
     async def send_model_command(self, key):
         try:
             async with self.car.lock:
-                if not self.armed or key != self.decision or not self.car.connected:
+                if key != self.drive_direction() or not self.car.connected:
                     return
                 await self.car.write(self.car.client, key)
                 self.last_command = key
@@ -513,11 +525,19 @@ class Panel:
                 self.band_button.configure(text="Подключить")
                 self.band_button.state(["!disabled"])
                 self.clear_signal()
+                self.clear_contacts()
                 self.log("band_end", reason=d or "disconnected")
+            elif kind == "contact":
+                stamp, values, source = d
+                if not self.cancel.is_set() and time.monotonic() - stamp < 5:
+                    self.contact_at = stamp
+                    self.contacts.update_values(values)
+                    self.contact_status.set(f"Вид сверху · {source}" if values else "Нет показаний")
             elif not self.cancel.is_set():
                 stamp, d = d
                 if time.monotonic() - stamp > 1:
                     continue
+                queue_ms = round((time.monotonic() - stamp) * 1000, 2)
                 if d is None:
                     self.clear_signal()
                     self.log("eeg_gap")
@@ -532,15 +552,19 @@ class Panel:
                 )
                 self.model(d)
                 self.log("frame", source=d["source"], serial=self.serial.get(),
+                         analysis_ms=d["analysis_ms"], queue_ms=queue_ms,
                          signal_time=d["end"], alpha=a, closed_score=closed_score(a, self.weights) if self.weights else None,
                          calibrated=self.threshold is not None, decision=self.decision,
                          armed=self.armed)
                 plot(self.canvas, d)
+        if self.contact_at is not None and time.monotonic() - self.contact_at >= 5:
+            self.clear_contacts()
         if self.data and time.monotonic() - self.updated > self.stream_timeout():
             self.band_status.set("Ждём свежие данные…")
             self.clear_signal()
         if self.car.client and not self.car.connected and not self.connect_task:
             self.car.client = None
+            self.car_picker.state(["!disabled"])
             self.car_status.set("Связь потеряна")
             self.car_button.configure(text="Подключить")
             self.action.set("Нет связи")
@@ -563,7 +587,7 @@ class Panel:
             ]
         )
         self.try_model.configure(
-            text="Остановить" if self.armed else "Начать движение"
+            text="Завершить заезд" if self.armed else "Начать движение"
         )
         self.try_model.state(
             [
@@ -583,7 +607,10 @@ class Panel:
 async def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--serial", default="822580")
+    parser.add_argument("--car", choices=CAR_PROTOCOLS, default="neuro_car_black")
     parser.add_argument("--connect", action="store_true")
+    parser.add_argument("--connect-band", action="store_true", help="открыть мониторинг повязки")
+    parser.add_argument("--chimera", action="store_true", help="читать текущую запись Capsule Chimera на macOS")
     args = parser.parse_args()
     root = tk.Tk()
     folder = ROOT / "recordings" / "panel"
@@ -596,11 +623,13 @@ async def main():
         journal.write(json.dumps(row, ensure_ascii=False) + "\n")
 
     print(f"Журнал пульта: {path}", flush=True)
-    log("started", serial=args.serial, car=CAR)
-    panel = Panel(root, args.serial, log)
+    panel = Panel(root, args.serial, log, car_name=args.car, chimera=args.chimera)
+    log("started", serial=args.serial, car=panel.car_picker.get(),
+        source="Capsule" if args.chimera else "SDK")
     try:
-        if args.connect:
+        if args.connect or args.connect_band:
             panel.toggle_band()
+        if args.connect:
             panel.run(panel.toggle_car())
         while not panel.closing:
             root.update()
@@ -608,10 +637,9 @@ async def main():
             await asyncio.sleep(0.035)
     finally:
         panel.close()
-        for task in (panel.model_task, panel.pulse_task):
-            if task and not task.done():
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
+        if panel.model_task and not panel.model_task.done():
+            panel.model_task.cancel()
+            await asyncio.gather(panel.model_task, return_exceptions=True)
         if panel.connect_task:
             task = panel.connect_task
             task.cancel()
