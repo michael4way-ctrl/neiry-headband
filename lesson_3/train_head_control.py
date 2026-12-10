@@ -10,7 +10,7 @@ from sklearn.metrics import balanced_accuracy_score, confusion_matrix, roc_auc_s
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
-from head_model import CHANNELS, MODEL, ROOT, features, normalize, tilt_command
+from head_model import CHANNELS, MODEL, ROOT, features
 from panel_signal import SESSIONS
 
 
@@ -34,7 +34,9 @@ def dataset():
         rows.extend((day, block, int(label == "closed"), x) for x in values)
 
     local = november / "session.h5"
-    session = local if local.exists() else next(SESSIONS.glob("531d92ca-*/session.h5"))
+    session = local if local.exists() else next(SESSIONS.glob("531d92ca-*/session.h5"), None)
+    if session is None:
+        raise FileNotFoundError(f"Для повторного обучения нужна исходная запись {local}")
     with h5py.File(session) as f, (november / "calibration_eeg.csv").open() as labels:
         assert (
             tuple(f.attrs["channelNames"]) == CHANNELS
@@ -133,30 +135,11 @@ def train():
     weight = float(classifier.coef_[0, 0] / scale.scale_[0])
     intercept = float(classifier.intercept_[0] - weight * scale.mean_[0])
 
-    folder = ROOT / "recordings/821733-c1bc7c2c"
-    offsets = []
-    centers = []
-    for path in (folder / "tilt_reference.json", folder / "tilt_reference_repeat.json"):
-        obs = json.loads(path.read_text())
-        poses = np.array(
-            [normalize(np.array(obs[k])) for k in ("center", "left", "right")]
-        )
-        centers.append(poses[0])
-        offsets.append(poses - poses[0])
-    for i in (0, 1):
-        print(
-            "Наклоны, другой повтор",
-            [
-                tilt_command(v + centers[i], centers[i], offsets[1 - i])
-                for v in offsets[i]
-            ],
-        )
     artifact = {
         "version": 1,
         "name": "alpha_lr",
         "weight": weight,
         "intercept": intercept,
-        "offsets": np.mean(offsets, axis=0).tolist(),
         "channels": list(CHANNELS),
         "validation": results,
     }

@@ -12,19 +12,16 @@ import numpy as np
 from bleak import BleakClient
 
 from alpha_car import BLACK_COMMANDS, RX, CarNotFound, find_car
-from head_model import CHANNELS, MODEL, ROOT, closed_score, normalize, tilt_command
+from head_model import CHANNELS, MODEL, ROOT, closed_score
 from panel_signal import read_band
 
-NAMES = {"F": "Вперёд", "B": "Назад", "L": "Влево", "R": "Вправо", "S": "Стоп"}
+NAMES = {"F": "Вперёд", "B": "Назад", "S": "Стоп"}
 PAYLOAD = {
     "F": BLACK_COMMANDS[b"F,35"],
-    "L": BLACK_COMMANDS[b"L,35"],
-    "R": BLACK_COMMANDS[b"R,35"],
     "S": BLACK_COMMANDS[b"S"],
     "B": BLACK_COMMANDS[b"B,35"],
 }
 CAR = "neuro_car_black"
-TX = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
 PAPER, INK, MUTED = "#f6f7f5", "#192b29", "#51635e"
 COLORS = ("#007e72", "#5a62ab", "#ac572a", "#784c86")
 
@@ -35,7 +32,6 @@ class Car:
         self.client = None
         self.lock = asyncio.Lock()
         self.version = 0
-        self.turn_payloads = {}
 
     async def connect(self):
         target = await find_car(CAR)
@@ -43,7 +39,6 @@ class Car:
         try:
             await client.connect()
             await self.write(client, "S")
-            self.turn_payloads.clear()
         except BaseException:
             if client.is_connected:
                 await client.disconnect()
@@ -55,49 +50,14 @@ class Car:
     def connected(self):
         return self.client is not None and self.client.is_connected
 
-    async def write(self, client, key, payload=None):
-        payload = payload or PAYLOAD[key]
+    async def write(self, client, key):
+        payload = PAYLOAD[key]
         try:
             await asyncio.wait_for(client.write_gatt_char(RX, payload), 2)
         except Exception as exc:
             self.log("ble_error", command=key, error=repr(exc))
             raise
         self.log("ble_write", command=key, payload=payload.decode())
-
-    async def reply(self, expected):
-        for _ in range(5):
-            await asyncio.sleep(0.04)
-            value = await asyncio.wait_for(self.client.read_gatt_char(TX), 1)
-            if value.strip() == expected:
-                return True
-        return False
-
-    async def drive(self, key):
-        if key not in ("L", "R"):
-            await self.write(self.client, key)
-            return True
-        if key not in self.turn_payloads:
-            await self.write(self.client, "S")
-            tx = self.client.services.get_characteristic(TX)
-            if tx is not None and "read" in tx.properties and await self.reply(b"ACK"):
-                await self.write(self.client, "ping", b"ping")
-                if await self.reply(b"OK"):
-                    for payload in (PAYLOAD[key], f"{key},35".encode()):
-                        await self.write(self.client, key, payload)
-                        if await self.reply(b"ACK"):
-                            self.turn_payloads[key] = payload
-                            self.log("turn_ack", command=key, payload=payload.decode())
-                            return True
-                    self.turn_payloads[key] = None
-                    self.log("turn_unconfirmed", command=key)
-            if key not in self.turn_payloads:
-                self.turn_payloads[key] = PAYLOAD[key]
-        payload = self.turn_payloads[key]
-        if payload is None:
-            await self.write(self.client, "S")
-            return False
-        await self.write(self.client, key, payload)
-        return True
 
     async def stop(self):
         self.version += 1
@@ -108,20 +68,17 @@ class Car:
     async def pulse(self, key, report):
         self.version += 1
         version = self.version
-        status = "Стоп"
         try:
             async with self.lock:
                 if version != self.version or not self.connected:
                     return
-                if not await self.drive(key):
-                    status = f"Стоп · плата не подтвердила «{NAMES[key]}»"
-                    return
+                await self.write(self.client, key)
             report(NAMES[key])
             await asyncio.sleep(0.6)
         finally:
             if version == self.version:
                 await self.stop()
-                report(status)
+                report("Стоп")
 
     async def disconnect(self):
         try:
@@ -248,13 +205,13 @@ class Panel:
         tabs.add(model, text="По повязке")
         tabs.select(model)
         self.directions = []
-        for i, key in enumerate(("L", "F", "B", "R")):
+        for i, key in enumerate(("F", "B")):
             b = ttk.Button(manual, text=NAMES[key], command=lambda k=key: self.drive(k))
             b.grid(row=0, column=i, sticky="ew", padx=2)
             manual.columnconfigure(i, weight=1)
             self.directions.append(b)
         ttk.Label(manual, text="Одно нажатие — импульс 0,6 с.").grid(
-            row=1, column=0, columnspan=4, sticky="w", pady=(7, 0)
+            row=1, column=0, columnspan=2, sticky="w", pady=(7, 0)
         )
         self.calibrate = ttk.Button(model, text="Калибровать", command=self.begin_step)
         self.calibrate.grid(row=0, column=0, sticky="w")
@@ -286,7 +243,6 @@ class Panel:
 
     def reset_model(self):
         self.threshold = None
-        self.neutral = None
         self.step = 0
         self.collecting = False
         self.open_score = None
@@ -429,63 +385,46 @@ class Panel:
 
     def instruction(self):
         return (
-            "Смотри прямо с открытыми глазами",
+            "Смотри прямо с открытыми глазами 12 с",
             "Закрой глаза на 12 с",
-            "Открой глаза и держи голову ровно",
         )[self.step]
 
     def model(self, d):
         if not self.weights or tuple(d["names"]) != CHANNELS:
             self.disarm()
-            self.decision = "S"
-            self.threshold = None
+            self.reset_model()
             self.preview.set("Для этих каналов нет обученной модели")
             return
         score = closed_score(d["alpha"], self.weights)
-        end, pose = d["end"], d["pose"]
+        end = d["end"]
         if self.collecting:
             elapsed = end - self.start
-            if self.step < 2:
-                if end >= self.next_window:
-                    self.next_window = end + 3
-                    if score is not None:
-                        self.values.append(score)
-                duration = 12
-            else:
-                if elapsed >= 1 and pose is not None:
-                    self.values.append(pose)
-                duration = 3
-            if elapsed < duration:
+            if end >= self.next_window:
+                self.next_window = end + 3
+                if score is not None:
+                    self.values.append(score)
+            if elapsed < 12:
                 self.preview.set(
-                    f"{self.instruction()} · ещё {int(np.ceil(duration - elapsed))} с"
+                    f"{self.instruction()} · ещё {int(np.ceil(12 - elapsed))} с"
                 )
                 return
             self.collecting = False
-            if len(self.values) < (2 if self.step < 2 else 4):
+            if len(self.values) < 2:
                 self.notice = "Мало чистых данных. "
                 return
-            value = np.median(self.values, axis=0)
+            value = float(np.median(self.values))
             if self.step == 0:
                 self.open_score = value
-            elif self.step == 1:
+                self.step = 1
+            else:
                 separation = value - self.open_score
                 if separation < 0.10:
                     self.reset_model()
                     self.notice = "Глаза плохо различаются. "
                     return
-                self.eye_limit = (self.open_score + value) / 2
+                self.threshold = (self.open_score + value) / 2
                 self.eye_margin = 0.15 * separation
-            else:
-                if np.linalg.norm(value) < 0.95:
-                    self.notice = "Голова двигалась. "
-                    return
-                self.neutral = normalize(value)
-            self.step += 1
-            if self.step == 3 or (self.step == 2 and d["source"] == "Capsule"):
-                self.threshold = self.eye_limit
-                self.log("calibrated", threshold=self.threshold, margin=self.eye_margin,
-                         steering=self.neutral is not None,
-                         neutral=self.neutral.tolist() if self.neutral is not None else None)
+                self.log("calibrated", threshold=self.threshold, margin=self.eye_margin)
 
         estimate = (
             "помеха" if score is None else ("закрыты" if score >= 0.5 else "открыты")
@@ -505,23 +444,12 @@ class Panel:
                 self.eyes_closed = True
             elif score <= self.threshold - self.eye_margin:
                 self.eyes_closed = False
-            if self.eyes_closed:
-                key = "B"
-            elif self.neutral is None:
-                key = "F"
-            else:
-                key = tilt_command(
-                    pose, self.neutral, self.weights["offsets"], self.decision
-                )
+            key = "B" if self.eyes_closed else "F"
         if key != self.decision:
             self.stable_since = time.monotonic()
         self.decision = key
-        hint = (
-            " · только глаза (Capsule). Для наклонов нужен поток SDK"
-            if d["source"] == "Capsule"
-            else " · ровно / наклон к плечу"
-        )
-        self.preview.set(f"Прогноз: {NAMES[key]}{hint}")
+        hint = {"F": "глаза открыты", "B": "глаза закрыты", "S": "помеха в ЭЭГ"}
+        self.preview.set(f"{hint[key].capitalize()} → {NAMES[key]}")
 
     def arm(self):
         if self.armed:
@@ -556,8 +484,7 @@ class Panel:
         key = self.decision
         if key != "S" and now - self.stable_since < 0.45:
             return
-        unsupported = key in self.car.turn_payloads and self.car.turn_payloads[key] is None
-        if key == self.last_command and (key == "S" or unsupported or now - self.last_write < 0.5):
+        if key == self.last_command and (key == "S" or now - self.last_write < 0.5):
             return
         self.model_task = self.run(self.send_model_command(key))
 
@@ -566,10 +493,10 @@ class Panel:
             async with self.car.lock:
                 if not self.armed or key != self.decision or not self.car.connected:
                     return
-                accepted = await self.car.drive(key)
+                await self.car.write(self.car.client, key)
                 self.last_command = key
                 self.last_write = time.monotonic()
-                self.action.set(NAMES[key] if accepted else f"Стоп · плата не подтвердила «{NAMES[key]}»")
+                self.action.set(NAMES[key])
         except Exception:
             self.stop()
             raise
@@ -606,7 +533,6 @@ class Panel:
                 self.model(d)
                 self.log("frame", source=d["source"], serial=self.serial.get(),
                          signal_time=d["end"], alpha=a, closed_score=closed_score(a, self.weights) if self.weights else None,
-                         pose=None if d["pose"] is None else d["pose"].tolist(),
                          calibrated=self.threshold is not None, decision=self.decision,
                          armed=self.armed)
                 plot(self.canvas, d)

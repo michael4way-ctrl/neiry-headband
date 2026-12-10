@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import h5py
 import numpy as np
 
-from alpha_car import MEMS, HeadTilt, alpha_fraction, connection, streaming
+from alpha_car import alpha_fraction, connection, streaming
 
 SESSIONS = (
     Path.home() / "Library/Containers/com.brainbit.CapsuleChimera/Capsule Data/Sessions"
@@ -32,7 +32,7 @@ def active_session(serial):
             continue
 
 
-def frame(samples, times, names, rate, source, pose=None):
+def frame(samples, times, names, rate, source):
     if len(times) != round(rate * 3) or not np.isfinite(samples).all():
         return None
     if not np.allclose(np.diff(times), 1 / rate, rtol=0.25, atol=1e-6):
@@ -43,7 +43,6 @@ def frame(samples, times, names, rate, source, pose=None):
         "rate": rate,
         "source": source,
         "alpha": alpha_fraction(samples, rate),
-        "pose": pose,
         "end": float(times[-1]),
     }
 
@@ -82,9 +81,6 @@ def from_sdk(serial, publish, stop):
         names = [channels.get_name_by_index(i) for i in range(len(channels))]
         samples = deque(maxlen=round(3 * rate))
         times = deque(maxlen=samples.maxlen)
-        tilt = HeadTilt()
-        mems = MEMS(device, locator.get_lib())
-        mems.set_on_update(tilt.receive)
 
         def eeg(_, packet):
             for i in range(packet.get_samples_count()):
@@ -102,7 +98,6 @@ def from_sdk(serial, publish, stop):
                 locator.update()
                 now = time.monotonic()
                 if now >= refresh and times and previous != times[-1]:
-                    pose = tilt.position()
                     publish(
                         frame(
                             np.asarray(samples),
@@ -110,7 +105,6 @@ def from_sdk(serial, publish, stop):
                             names,
                             rate,
                             "SDK",
-                            pose,
                         )
                     )
                     previous, refresh, last_change = times[-1], now + 0.25, now
